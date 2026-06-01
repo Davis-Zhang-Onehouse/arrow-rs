@@ -32,7 +32,7 @@
 //!  a union with more than 127 possible types can be modeled as a union of
 //!  unions”).
 //!
-//! This module exposes three layers of the API surface, from highest to lowest-level:
+//! This module exposes four public types, from highest to lowest-level:
 //!
 //! * [`ReaderBuilder`](crate::reader::ReaderBuilder): configures how Avro is read (batch size, strict union handling,
 //!   string representation, reader schema, etc.) and produces either:
@@ -45,6 +45,8 @@
 //! * [`Decoder`](crate::reader::Decoder): a push‑based row decoder that consumes SOE framed Avro bytes and yields ready
 //!   `RecordBatch` values when batches fill. This is suitable for integrating with async
 //!   byte streams, network protocols, or other custom data sources.
+//! * [`AvroBodyDecoder`](crate::reader::AvroBodyDecoder): decodes bare Avro record bodies (no OCF/SOE/length framing)
+//!   into `RecordBatch`es, for callers that own their own record framing.
 //!
 //! ## Encodings and when to use which type
 //!
@@ -1266,6 +1268,56 @@ impl<R: BufRead> Iterator for Reader<R> {
 impl<R: BufRead> RecordBatchReader for Reader<R> {
     fn schema(&self) -> SchemaRef {
         self.schema()
+    }
+}
+
+/// A low-level decoder that turns **bare Avro record bodies** (no OCF, SOE, Confluent, or
+/// length framing) directly into Arrow [`RecordBatch`]es using a fixed writer schema.
+///
+/// This is the engine behind [`Decoder`]/[`Reader`] exposed for callers that own their own
+/// record framing (e.g. Hudi log blocks, which prefix each datum with a 4-byte length).
+/// Feed each record body to [`AvroBodyDecoder::decode`], then drain with
+/// [`AvroBodyDecoder::flush`].
+#[derive(Debug)]
+pub struct AvroBodyDecoder {
+    inner: RecordDecoder,
+}
+
+impl AvroBodyDecoder {
+    /// Build a decoder for `writer_schema`.
+    ///
+    /// * `utf8_view` — produce `Utf8View`/`BinaryView` columns instead of `Utf8`/`Binary`.
+    /// * `strict_mode` — reject ambiguous/lossy unions that would otherwise be coerced (see ReaderBuilder::with_strict_mode).
+    pub fn try_new(
+        writer_schema: &AvroSchema,
+        utf8_view: bool,
+        strict_mode: bool,
+    ) -> Result<Self, ArrowError> {
+        let ws = writer_schema.schema()?;
+        let root = AvroFieldBuilder::new(&ws)
+            .with_utf8view(utf8_view)
+            .with_strict_mode(strict_mode)
+            .build()?;
+        Ok(Self {
+            inner: RecordDecoder::try_new_with_options(root.data_type())?,
+        })
+    }
+
+    /// The Arrow schema this decoder produces (derived from the writer schema).
+    pub fn schema(&self) -> SchemaRef {
+        self.inner.schema().clone()
+    }
+
+    /// Decode `count` consecutive Avro record bodies from the front of `body`.
+    /// Returns the number of bytes consumed.
+    pub fn decode(&mut self, body: &[u8], count: usize) -> Result<usize, ArrowError> {
+        self.inner.decode(body, count)
+    }
+
+    /// Drain all rows decoded since the last flush into a single [`RecordBatch`].
+    /// If no rows have been decoded since the last flush, returns an empty batch.
+    pub fn flush(&mut self) -> Result<RecordBatch, ArrowError> {
+        self.inner.flush()
     }
 }
 
@@ -8709,5 +8761,30 @@ mod test {
             expected, batch,
             "entire RecordBatch mismatch (schema, all columns, all rows)"
         );
+    }
+}
+
+#[cfg(test)]
+mod body_decoder_tests {
+    use super::AvroBodyDecoder;
+    use arrow_array::Array;
+
+    #[test]
+    fn test_avro_body_decoder_decodes_bare_bodies() {
+        let schema = crate::schema::AvroSchema::new(
+            r#"{"type":"record","name":"R","fields":[{"name":"x","type":"long"}]}"#.to_string(),
+        );
+        let mut dec = AvroBodyDecoder::try_new(&schema, false, false).unwrap();
+        // Avro long 7 => zig-zag 14 => single byte 0x0E (a bare body, no framing)
+        let consumed = dec.decode(&[0x0E], 1).unwrap();
+        assert_eq!(consumed, 1);
+        let batch = dec.flush().unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        let col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .unwrap();
+        assert_eq!(col.value(0), 7);
     }
 }
